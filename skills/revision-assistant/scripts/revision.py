@@ -114,7 +114,8 @@ def check(review: Review) -> tuple[list[str], list[str]]:
 def render(review: Review) -> tuple[str, str]:
     log, index = load_log(review), finding_index(review)
     names = {s["id"]: s["name"] for s in review.panel["seats"]}
-    plan = [f"# 第 {review.round} 轮修改方案（修改前后对照）", "",
+    title = f"第 {review.round} 轮返修" if review.origin == "journal" else f"第 {review.round} 轮预审"
+    plan = [f"# {title}修改方案（修改前后对照）", "",
             "本文件只提出修改建议；稿件由负责人自行修改。[[待补：…]] 处需在项目中实际运行分析后填入。", ""]
     letter = ["# Response to reviewers (draft)", ""]
     for seat_id in review.seat_ids():
@@ -126,7 +127,8 @@ def render(review: Review) -> tuple[str, str]:
         for fid in ids:
             finding, entry = index[fid][1], log["entries"].get(fid)
             plan += [f"### {fid}（{finding['severity']}）", "", f"- 意见要求：{finding['request']}"]
-            letter += [f"**Comment {fid}.** {finding['observation']} {finding['request']}", ""]
+            original = finding.get("comment") or f"{finding['observation']} {finding['request']}"
+            letter += [f"**Comment {fid}.** {original}", ""]
             if entry is None:
                 plan += ["- 处理决定：尚未决定", ""]
                 letter += ["**Response.** [[待补：尚未决定]]", ""]

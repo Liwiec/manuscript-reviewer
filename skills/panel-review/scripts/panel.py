@@ -6,6 +6,10 @@ the reviewer panel, every finding, and the checks that tie the editor's report b
 A finding is accepted only when its quote appears verbatim in the manuscript paragraphs it cites, and a
 journal-policy finding only when its clause also appears verbatim in a saved journal text, so nothing can be
 attributed to the manuscript or the journal that they do not say.
+
+A round can also hold a real journal decision letter (prepare --origin journal, then add-comments): each
+editor's or reviewer's comment is registered only when it appears verbatim in the saved letter, so the
+revision assistant works from what the journal actually wrote.
 """
 
 from __future__ import annotations
@@ -40,6 +44,8 @@ OUTCOMES = {"tech": {"pass", "return"}, "ae": {"pass", "flag", "return"}, "desk"
 BLOCKING = {"return", "reject"}
 ENGINES = {"claude", "codex"}
 SCOPES = {"full", "screening"}
+ORIGINS = {"panel", "journal"}
+SEAT_ID = re.compile(r"^[a-z][a-z0-9]{0,23}$")
 SEVERITIES = ("major", "minor", "query")
 TYPES = {
     "reporting gap",
@@ -60,6 +66,7 @@ FINDING_KEYS = {
     "severity", "type", "location", "quote", *FINDING_TEXT,
     "necessity", "follows_up", "resolution", "source", "source_quote",
 }
+COMMENT_KEYS = {"severity", "type", "comment", "request", "location", "quote"}
 MIN_QUOTE = 8
 SOURCE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 USER_AGENT = "orca-manuscript-reviewer/1.1"
@@ -219,6 +226,15 @@ class Review:
     def scope(self) -> str:
         return self.panel.get("scope", "full")
 
+    @property
+    def origin(self) -> str:
+        """"panel" for a pre-submission review, "journal" for a real decision letter imported for revision."""
+        return self.panel.get("origin", "panel")
+
+    @property
+    def id_prefix(self) -> str:
+        return "J" if self.origin == "journal" else "R"
+
     def save_panel(self) -> None:
         write_json(self.folder / "panel.json", self.panel)
 
@@ -232,6 +248,8 @@ class Review:
         return [s["id"] for s in self.panel["seats"] if kind is None or s.get("kind", "reviewer") == kind]
 
     def required_ids(self) -> list[str]:
+        if self.origin == "journal":
+            return self.seat_ids("journal")
         screening = self.seat_ids("screening")
         return screening if self.scope == "screening" else screening + self.seat_ids("reviewer")
 
@@ -256,23 +274,46 @@ class Review:
         return (self.folder / "journal" / f"{name}.txt").read_text(encoding="utf-8")
 
 
-def prepare(manuscript: Path, out: Path, previous: Path | None, journal: str | None = None, scope: str = "full") -> Review:
+def prepare(
+    manuscript: Path,
+    out: Path,
+    previous: Path | None,
+    journal: str | None = None,
+    scope: str = "full",
+    origin: str = "panel",
+    round_no: int | None = None,
+) -> Review:
     if (out / "panel.json").exists():
         raise ReviewError(f"{out} already holds a review round; use a new folder for a new round")
     if scope not in SCOPES:
         raise ReviewError(f"scope must be one of {', '.join(sorted(SCOPES))}")
-    round_no, seats = 1, None
+    if origin not in ORIGINS:
+        raise ReviewError(f"origin must be one of {', '.join(sorted(ORIGINS))}")
+    seats = None
+    if origin == "journal":
+        # Seats of a decision letter (editor, reviewer 1, ...) are added one by one with add-comments.
+        if previous is not None:
+            raise ReviewError("a journal round starts from the submitted manuscript; do not pass --previous")
+        round_no, seats = round_no or 1, []
+    elif round_no is not None:
+        raise ReviewError("--round is only set for journal rounds; panel rounds are numbered from --previous")
+    else:
+        round_no = 1
     if previous is not None:
         prior = Review(previous.resolve())
         if not prior.registry["seats"]:
             raise ReviewError(f"{previous} has no registered findings to follow up")
         round_no = prior.round + 1
         journal = journal or prior.panel.get("journal")
-        # Re-reviews keep the earlier reviewers (yardstick continuity); rounds made before the screening stages get them added.
-        kept = [
-            seat_entry(s["id"], s["name"], s["engine"], s.get("kind", "reviewer"))
-            for s in prior.panel["seats"]
-        ]
+        # Re-reviews keep the earlier reviewers (yardstick continuity); rounds made before the screening stages get
+        # them added. After a real decision letter the panel's own seats judge whether the journal comments were met.
+        if prior.origin == "journal":
+            kept = [seat_entry(sid, name, eng, "reviewer") for sid, name, eng in REVIEWERS]
+        else:
+            kept = [
+                seat_entry(s["id"], s["name"], s["engine"], s.get("kind", "reviewer"))
+                for s in prior.panel["seats"]
+            ]
         known = {s["id"] for s in kept}
         seats = [seat_entry(sid, name, eng, "screening") for sid, name, eng in SCREENING if sid not in known] + kept
     if seats is None:
@@ -290,6 +331,7 @@ def prepare(manuscript: Path, out: Path, previous: Path | None, journal: str | N
         out / "panel.json",
         {
             "round": round_no,
+            "origin": origin,
             "previous": str(previous.resolve()) if previous else None,
             "journal": journal,
             "scope": scope,
@@ -425,6 +467,8 @@ def add(review: Review, seat_file: Path) -> list[dict]:
     data = load_json(seat_file)
     if not isinstance(data, dict):
         raise ReviewError(f"{seat_file} must hold a JSON object")
+    if review.origin == "journal":
+        raise ReviewError("this round holds a journal decision letter; register its comments with add-comments")
     seat = review.seat(data.get("seat", ""))
     kind = seat.get("kind", "reviewer")
     blocked = review.blocking_stages()
@@ -464,7 +508,7 @@ def add(review: Review, seat_file: Path) -> list[dict]:
     if errors:
         raise ReviewError(f"{seat_file} was not registered:\n- " + "\n- ".join(errors))
 
-    numbered = [{"id": f"R{review.round}-{seat['id']}-{i}", **f} for i, f in enumerate(findings, start=1)]
+    numbered = [{"id": f"{review.id_prefix}{review.round}-{seat['id']}-{i}", **f} for i, f in enumerate(findings, start=1)]
     review.registry["seats"][seat["id"]] = {
         "engine": data["engine"],
         "outcome": outcome,
@@ -473,6 +517,70 @@ def add(review: Review, seat_file: Path) -> list[dict]:
         "findings": numbered,
         "source": str(seat_file.resolve()),
         "source_sha256": sha256(seat_file.read_bytes()),
+        "registered_at": now(),
+    }
+    write_json(review.folder / "findings.json", review.registry)
+    return numbered
+
+
+def comment_errors(review: Review, where: str, comment: Any, source: str) -> list[str]:
+    if not isinstance(comment, dict):
+        return [f"{where}: must be an object"]
+    errors = [f"{where}: unknown field {key!r}" for key in sorted(set(comment) - COMMENT_KEYS)]
+    if comment.get("severity") not in SEVERITIES:
+        errors.append(f"{where}: severity must be one of {', '.join(SEVERITIES)}")
+    if comment.get("type") not in TYPES:
+        errors.append(f"{where}: type must be one of {', '.join(sorted(TYPES))}")
+    for key in ("comment", "request"):
+        if not isinstance(comment.get(key), str) or not comment[key].strip():
+            errors.append(f"{where}: {key} is required")
+    if isinstance(comment.get("comment"), str):
+        errors += source_errors(review, where, {"source": source, "source_quote": comment["comment"]})
+    if "location" in comment or "quote" in comment:
+        errors += quote_errors(review, where, comment)
+    return errors
+
+
+def add_comments(review: Review, letter_file: Path) -> list[dict]:
+    """Register one editor's or reviewer's comments from a real decision letter, each copied verbatim."""
+    if review.origin != "journal":
+        raise ReviewError("add-comments is for journal rounds; prepare one with --origin journal")
+    data = load_json(letter_file)
+    if not isinstance(data, dict):
+        raise ReviewError(f"{letter_file} must hold a JSON object")
+    errors = [f"unknown field {k!r}" for k in sorted(set(data) - {"seat", "name", "source", "comments"})]
+    sid, name, source, comments = data.get("seat"), data.get("name"), data.get("source"), data.get("comments")
+    if not isinstance(sid, str) or not SEAT_ID.match(sid):
+        errors.append("seat must be a short lower-case id such as editor, reviewer1 or reviewer2")
+    elif any(s["id"] == sid for s in review.panel["seats"]):
+        errors.append(f"seat {sid!r} is already registered in this round")
+    if not isinstance(name, str) or not name.strip():
+        errors.append("name is required, as written in the letter (e.g. 'Reviewer #1')")
+    if not isinstance(source, str):
+        errors.append("source must name the decision letter saved with add-source")
+        source = ""
+    if not isinstance(comments, list) or not comments:
+        errors.append("comments must be a non-empty list")
+        comments = []
+    for i, comment in enumerate(comments, start=1):
+        errors += comment_errors(review, f"comment {i}", comment, source)
+    if errors:
+        raise ReviewError(f"{letter_file} was not registered:\n- " + "\n- ".join(errors))
+
+    numbered = [
+        {"id": f"{review.id_prefix}{review.round}-{sid}-{i}", **c, "source": source}
+        for i, c in enumerate(comments, start=1)
+    ]
+    review.panel["seats"].append(seat_entry(sid, name, "journal", "journal"))
+    review.save_panel()
+    review.registry["seats"][sid] = {
+        "engine": "journal",
+        "outcome": None,
+        "summary": None,
+        "strengths": [],
+        "findings": numbered,
+        "source": str(letter_file.resolve()),
+        "source_sha256": sha256(letter_file.read_bytes()),
         "registered_at": now(),
     }
     write_json(review.folder / "findings.json", review.registry)
@@ -500,7 +608,8 @@ def set_scope(review: Review, scope: str) -> None:
 
 def status_lines(review: Review) -> list[str]:
     lines = [
-        f"Round {review.round} ({review.scope}): {review.panel['manuscript']['source']}",
+        (f"Journal decision letter, revision round {review.round}" if review.origin == "journal"
+         else f"Round {review.round} ({review.scope})") + f": {review.panel['manuscript']['source']}",
         f"Journal: {review.panel.get('journal') or 'not set'}; "
         f"package files: {len(review.panel.get('package', []))}; journal sources: {', '.join(review.panel.get('sources', {})) or 'none'}",
     ]
@@ -537,7 +646,8 @@ def render(review: Review) -> str:
             continue
         if entry.get("outcome"):
             out += [f"结论：{entry['outcome']}", ""]
-        out += [f"总体评价：{entry['summary']}", ""]
+        if entry.get("summary"):
+            out += [f"总体评价：{entry['summary']}", ""]
         for strength in entry["strengths"]:
             out.append(f"- 优点（{', '.join(strength['location'])}）：{strength['note']}")
         if entry["strengths"]:
@@ -546,12 +656,14 @@ def render(review: Review) -> str:
             tags = [f["severity"], f["type"], *([f["necessity"]] if f.get("necessity") else [])]
             if f.get("follows_up"):
                 tags.append(f"回应 {f['follows_up']}：{f['resolution']}")
-            out += [
-                f"### {f['id']}（{'；'.join(tags)}）",
-                "",
-                f"- 位置：{', '.join(f['location'])}",
-                f"- 原文：“{f['quote']}”",
-            ]
+            out += [f"### {f['id']}（{'；'.join(tags)}）", ""]
+            if "comment" in f:
+                out += [f"- 审稿意见原文：“{f['comment']}”", f"- 要求：{f['request']}"]
+                if f.get("location"):
+                    out += [f"- 涉及位置：{', '.join(f['location'])}", f"- 稿件原文：“{f['quote']}”"]
+                out.append("")
+                continue
+            out += [f"- 位置：{', '.join(f['location'])}", f"- 原文：“{f['quote']}”"]
             if f.get("source"):
                 out.append(f"- 期刊原文（{f['source']}）：“{f['source_quote']}”")
             out += [
@@ -569,7 +681,7 @@ def check_report(review: Review, report: Path) -> tuple[list[str], list[str]]:
     prior = review.previous()
     ids = set(review.seat_ids()) | (set(prior.seat_ids()) if prior else set())
     seats = "|".join(re.escape(s) for s in sorted(ids, key=len, reverse=True))
-    cited = set(re.findall(rf"\bR\d+-(?:{seats})-\d+\b", text))
+    cited = set(re.findall(rf"\b[RJ]\d+-(?:{seats})-\d+\b", text))
     errors, notes = [], []
 
     missing = [sid for sid in review.required_ids() if sid not in review.registry["seats"]]
@@ -610,6 +722,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--previous", type=Path, help="previous round folder, for a re-review")
     p.add_argument("--journal", help="target journal name")
     p.add_argument("--scope", default="full", choices=sorted(SCOPES), help="screening: stages 1-3 only")
+    p.add_argument("--origin", default="panel", choices=sorted(ORIGINS),
+                   help="journal: import a real decision letter (use the manuscript version the journal reviewed)")
+    p.add_argument("--round", type=int, dest="round_no", help="journal rounds only: revision round number (default 1)")
 
     p = sub.add_parser("add-file", help="record one file of the submission package")
     p.add_argument("folder", type=Path)
@@ -626,6 +741,10 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("add", help="validate one stage's or reviewer's JSON and register its findings")
     p.add_argument("folder", type=Path)
     p.add_argument("seat_file", type=Path)
+
+    p = sub.add_parser("add-comments", help="register one editor's or reviewer's comments from a saved decision letter")
+    p.add_argument("folder", type=Path)
+    p.add_argument("letter_file", type=Path)
 
     p = sub.add_parser("proceed", help="record the owner's decision to send a stopped manuscript to the reviewers")
     p.add_argument("folder", type=Path)
@@ -647,7 +766,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "prepare":
-            review = prepare(args.manuscript, args.out, args.previous, args.journal, args.scope)
+            review = prepare(args.manuscript, args.out, args.previous, args.journal, args.scope, args.origin, args.round_no)
             print(f"Round {review.round}: {len(review.paragraphs)} paragraphs written to {args.out / 'manuscript.txt'}")
             return 0
         review = Review(args.folder)
@@ -661,6 +780,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Registered {len(numbered)} finding(s): {', '.join(f['id'] for f in numbered) or 'none'}")
             if review.blocking_stages() and not review.panel.get("gate_override"):
                 print("GATE: a screening stage stopped the manuscript; tell the owner and wait for their decision.")
+        elif args.command == "add-comments":
+            numbered = add_comments(review, args.letter_file)
+            print(f"Registered {len(numbered)} comment(s): {', '.join(f['id'] for f in numbered)}")
         elif args.command == "proceed":
             proceed(review, args.note)
             print("Owner decision recorded; reviewers may now be registered.")

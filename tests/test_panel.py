@@ -339,5 +339,100 @@ class ReportTests(PanelTestCase):
         self.assertIn("Missing: tech, ae, desk, fit, methods, domain, reporting, devil", out.getvalue())
 
 
+LETTER = """Decision: major revision.
+
+Reviewer #1
+1. The authors state that short sleep proves causation. Please temper this claim given the observational design.
+2. How was sleep duration measured?
+"""
+
+
+class JournalLetterTests(PanelTestCase):
+    def setUp(self):
+        super().setUp()
+        self.journal = panel.prepare(self.manuscript, self.root / "j1", None, journal="BMC Endocrine Disorders", origin="journal")
+        letter = self.root / "letter.txt"
+        letter.write_text(LETTER, encoding="utf-8")
+        panel.add_source(self.journal, "decision-letter", file=letter)
+        self.journal = panel.Review(self.root / "j1")
+
+    def comments_file(self, comments, seat="reviewer1", name="Reviewer #1", source="decision-letter"):
+        path = self.root / f"{seat}-comments.json"
+        path.write_text(json.dumps({"seat": seat, "name": name, "source": source, "comments": comments}), encoding="utf-8")
+        return path
+
+    def causal(self, **overrides):
+        base = {"severity": "major", "type": "interpretation",
+                "comment": "The authors state that short sleep proves causation. Please temper this claim given the observational design.",
+                "request": "Rephrase the conclusion as an association.",
+                "location": ["P0004"], "quote": "which proves that sleep causes diabetes"}
+        base.update(overrides)
+        return base
+
+    def test_journal_round_has_no_panel_seats_and_refuses_panel_findings(self):
+        self.assertEqual(self.journal.origin, "journal")
+        self.assertEqual(self.journal.panel["seats"], [])
+        with self.assertRaisesRegex(panel.ReviewError, "add-comments"):
+            panel.add(self.journal, self.seat_file("devil", [finding()]))
+        with self.assertRaisesRegex(panel.ReviewError, "journal rounds"):
+            panel.add_comments(self.review, self.comments_file([self.causal()]))
+
+    def test_comments_copied_verbatim_from_the_letter_get_j_ids(self):
+        numbered = panel.add_comments(self.journal, self.comments_file([
+            self.causal(),
+            {"severity": "query", "type": "reporting gap", "comment": "How was sleep duration measured?",
+             "request": "Describe the sleep measure."},
+        ]))
+        self.assertEqual([f["id"] for f in numbered], ["J1-reviewer1-1", "J1-reviewer1-2"])
+        review = panel.Review(self.root / "j1")
+        self.assertEqual(review.seat("reviewer1")["name"], "Reviewer #1")
+        self.assertEqual(review.required_ids(), ["reviewer1"])
+        rendered = panel.render(review)
+        self.assertIn("审稿意见原文：“How was sleep duration measured?”", rendered)
+        self.assertIn("稿件原文：“which proves that sleep causes diabetes”", rendered)
+
+    def test_paraphrased_or_unsourced_comments_are_refused(self):
+        cases = {
+            "not found verbatim in journal source": [self.causal(comment="Short sleep cannot be shown to cause diabetes here.")],
+            "quote is not found verbatim": [self.causal(quote="sleep definitely causes diabetes")],
+            "severity must be": [self.causal(severity="critical")],
+            "request is required": [self.causal(request="")],
+        }
+        for message, comments in cases.items():
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(panel.ReviewError, message):
+                    panel.add_comments(self.journal, self.comments_file(comments))
+        with self.assertRaisesRegex(panel.ReviewError, "has not been saved"):
+            panel.add_comments(self.journal, self.comments_file([self.causal()], source="other-letter"))
+        with self.assertRaisesRegex(panel.ReviewError, "short lower-case id"):
+            panel.add_comments(self.journal, self.comments_file([self.causal()], seat="Reviewer 1"))
+        self.assertEqual(panel.Review(self.root / "j1").panel["seats"], [])
+
+    def test_a_seat_is_registered_once(self):
+        panel.add_comments(self.journal, self.comments_file([self.causal()]))
+        with self.assertRaisesRegex(panel.ReviewError, "already registered"):
+            panel.add_comments(panel.Review(self.root / "j1"), self.comments_file([self.causal()]))
+
+    def test_re_review_after_a_letter_uses_the_panel_and_follows_up_journal_comments(self):
+        panel.add_comments(self.journal, self.comments_file([self.causal()]))
+        r2 = panel.prepare(self.manuscript, self.root / "r2", self.root / "j1")
+        self.assertEqual(r2.round, 2)
+        self.assertEqual(r2.origin, "panel")
+        self.assertEqual(r2.seat_ids("reviewer"), ["fit", "methods", "domain", "reporting", "devil"])
+        self.assertEqual(r2.panel["journal"], "BMC Endocrine Disorders")
+        follow = finding(follows_up="J1-reviewer1-1", resolution="resolved", severity="minor")
+        r2 = self.register_all(r2, {"devil": [follow]})
+        report = self.root / "report.md"
+        report.write_text("J1-reviewer1-1 resolved (R2-devil-1).", encoding="utf-8")
+        self.assertEqual(panel.check_report(r2, report)[0], [])
+
+    def test_journal_options_are_checked(self):
+        with self.assertRaisesRegex(panel.ReviewError, "do not pass --previous"):
+            panel.prepare(self.manuscript, self.root / "j2", self.root / "j1", origin="journal")
+        with self.assertRaisesRegex(panel.ReviewError, "only set for journal rounds"):
+            panel.prepare(self.manuscript, self.root / "x", None, round_no=2)
+        j2 = panel.prepare(self.manuscript, self.root / "j2", None, origin="journal", round_no=2)
+        self.assertEqual(j2.id_prefix + str(j2.round), "J2")
+
 if __name__ == "__main__":
     unittest.main()

@@ -105,5 +105,27 @@ class RevisionTests(unittest.TestCase):
         self.assertEqual(log["entries"]["R1-devil-1"]["reason"], "b")
 
 
+    def test_journal_round_letter_quotes_the_reviewer_verbatim(self):
+        letter = self.root / "letter.txt"
+        letter.write_text("Reviewer 2: Please avoid causal language in the conclusion.", encoding="utf-8")
+        journal = panel.prepare(self.root / "ms.md", self.root / "j1", None, origin="journal")
+        panel.add_source(journal, "decision-letter", file=letter)
+        comments = self.root / "c.json"
+        comments.write_text(json.dumps({"seat": "reviewer2", "name": "Reviewer 2", "source": "decision-letter", "comments": [
+            {"severity": "major", "type": "interpretation", "comment": "Please avoid causal language in the conclusion.",
+             "request": "Rephrase as association."}]}), encoding="utf-8")
+        panel.add_comments(panel.Review(self.root / "j1"), comments)
+        journal = panel.Review(self.root / "j1")
+        self.assertEqual(revision.check(journal)[0], ["major findings without a decision: J1-reviewer2-1"])
+        revision.record(journal, self.entry(
+            finding="J1-reviewer2-1", decision="revise", response="We now describe an association.",
+            changes=[{"location": ["P0003"], "before": "which proves that sleep causes diabetes",
+                      "after": "which may reflect residual confounding"}]))
+        self.assertEqual(revision.check(journal)[0], [])
+        plan, letter_text = revision.render(journal)
+        self.assertIn("# 第 1 轮返修修改方案", plan)
+        self.assertIn("## Reviewer 2", letter_text)
+        self.assertIn("**Comment J1-reviewer2-1.** Please avoid causal language in the conclusion.", letter_text)
+
 if __name__ == "__main__":
     unittest.main()
