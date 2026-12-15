@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Keep the record of one pre-submission review round: numbered manuscript text, the reviewer panel,
-every reviewer's findings, and the checks that tie the editor's report back to those findings.
+"""Keep the record of one pre-submission review round: numbered manuscript text, the submission package,
+saved journal requirement texts, the three screening stages (technical check, assistant editor, desk editor),
+the reviewer panel, every finding, and the checks that tie the editor's report back to those findings.
 
-A finding is accepted only when its quote appears verbatim in the manuscript paragraphs it cites, so a
-reviewer cannot attribute to the manuscript something it does not say.
+A finding is accepted only when its quote appears verbatim in the manuscript paragraphs it cites, and a
+journal-policy finding only when its clause also appears verbatim in a saved journal text, so nothing can be
+attributed to the manuscript or the journal that they do not say.
 """
 
 from __future__ import annotations
@@ -14,20 +16,30 @@ import json
 import re
 import sys
 import unicodedata
+import urllib.request
 import zipfile
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-SEATS = [
-    ("fit", "期刊匹配与贡献", "claude"),
+SCREENING = [
+    ("tech", "技术审查", "claude"),
+    ("ae", "助理编辑审核", "claude"),
+    ("desk", "编辑初审", "claude"),
+]
+REVIEWERS = [
+    ("fit", "贡献与创新性", "claude"),
     ("methods", "方法学与统计", "codex"),
     ("domain", "领域与文献", "claude"),
     ("reporting", "报告规范与可重复性", "claude"),
     ("devil", "魔鬼代言人", "claude"),
 ]
+OUTCOMES = {"tech": {"pass", "return"}, "ae": {"pass", "flag", "return"}, "desk": {"send", "reject"}}
+BLOCKING = {"return", "reject"}
 ENGINES = {"claude", "codex"}
+SCOPES = {"full", "screening"}
 SEVERITIES = ("major", "minor", "query")
 TYPES = {
     "reporting gap",
@@ -36,23 +48,33 @@ TYPES = {
     "interpretation",
     "language/presentation",
     "ethics/editor-only",
+    "technical",
+    "policy",
+    "scope",
 }
 NECESSITY = {"essential", "optional"}
 RESOLUTIONS = {"resolved", "partially resolved", "unresolved"}
+FILE_ROLES = {"manuscript", "title-page", "cover-letter", "figure", "table", "supplement", "checklist", "other"}
 FINDING_TEXT = ("observation", "basis", "impact", "request")
-FINDING_KEYS = {"severity", "type", "location", "quote", *FINDING_TEXT, "necessity", "follows_up", "resolution"}
+FINDING_KEYS = {
+    "severity", "type", "location", "quote", *FINDING_TEXT,
+    "necessity", "follows_up", "resolution", "source", "source_quote",
+}
 MIN_QUOTE = 8
-PARAGRAPH_ID = re.compile(r"^P\d{4,}$")
+SOURCE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+USER_AGENT = "orca-manuscript-reviewer/1.1"
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 QUOTE_MAP = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"', "–": "-", "—": "-"})
+
+Fetch = Callable[[str], tuple[bytes, str]]
 
 
 class ReviewError(RuntimeError):
     """The review folder or an input file cannot be used as given."""
 
 
-# ---------- manuscript text ----------
+# ---------- text extraction ----------
 
 
 def read_paragraphs(path: Path) -> list[str]:
@@ -68,7 +90,7 @@ def read_paragraphs(path: Path) -> list[str]:
     elif suffix == ".pdf":
         raise ReviewError("PDF is not read directly: extract the text to a UTF-8 .txt file with the pdf skill first")
     else:
-        raise ReviewError(f"unsupported manuscript type {suffix!r}; use .docx, .md, .txt (or a .txt extracted from PDF)")
+        raise ReviewError(f"unsupported file type {suffix!r}; use .docx, .md, .txt (or a .txt extracted from PDF)")
     paragraphs = [p for p in paragraphs if p.strip()]
     if not paragraphs:
         raise ReviewError(f"no text found in {path}")
@@ -110,6 +132,45 @@ def run_text(paragraph: ET.Element) -> str:
     return "".join(parts).strip()
 
 
+class _TextOfHtml(HTMLParser):
+    BLOCKS = {"p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "br", "dt", "dd", "table"}
+    SKIP = {"script", "style", "noscript", "svg", "head"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self.skipping = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.SKIP:
+            self.skipping += 1
+        elif tag in self.BLOCKS:
+            self.parts.append("\n\n")
+
+    def handle_endtag(self, tag):
+        if tag in self.SKIP and self.skipping:
+            self.skipping -= 1
+        elif tag in self.BLOCKS:
+            self.parts.append("\n\n")
+
+    def handle_data(self, data):
+        if not self.skipping:
+            self.parts.append(data)
+
+
+def html_to_text(html: str) -> str:
+    parser = _TextOfHtml()
+    parser.feed(html)
+    blocks = (" ".join(block.split()) for block in re.split(r"\n\s*\n", "".join(parser.parts)))
+    return "\n\n".join(b for b in blocks if b)
+
+
+def http_fetch(url: str) -> tuple[bytes, str]:
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return response.read(), response.headers.get_content_charset() or "utf-8"
+
+
 def normalize(text: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", text).translate(QUOTE_MAP).split())
 
@@ -134,6 +195,14 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def seat_entry(sid: str, name: str, engine: str, kind: str) -> dict:
+    return {"id": sid, "name": name, "kind": kind, "engine": engine, "dispatch": None, "fallback": None}
+
+
 class Review:
     def __init__(self, folder: Path):
         self.folder = folder
@@ -146,14 +215,25 @@ class Review:
     def round(self) -> int:
         return self.panel["round"]
 
+    @property
+    def scope(self) -> str:
+        return self.panel.get("scope", "full")
+
+    def save_panel(self) -> None:
+        write_json(self.folder / "panel.json", self.panel)
+
     def seat(self, seat_id: str) -> dict:
         for seat in self.panel["seats"]:
             if seat["id"] == seat_id:
                 return seat
-        raise ReviewError(f"seat {seat_id!r} is not on this panel ({', '.join(self.seat_ids())})")
+        raise ReviewError(f"{seat_id!r} is not a stage or reviewer of this round ({', '.join(self.seat_ids())})")
 
-    def seat_ids(self) -> list[str]:
-        return [seat["id"] for seat in self.panel["seats"]]
+    def seat_ids(self, kind: str | None = None) -> list[str]:
+        return [s["id"] for s in self.panel["seats"] if kind is None or s.get("kind", "reviewer") == kind]
+
+    def required_ids(self) -> list[str]:
+        screening = self.seat_ids("screening")
+        return screening if self.scope == "screening" else screening + self.seat_ids("reviewer")
 
     def previous(self) -> Review | None:
         return Review(Path(self.panel["previous"])) if self.panel.get("previous") else None
@@ -163,19 +243,44 @@ class Review:
             for finding in self.registry["seats"].get(seat_id, {}).get("findings", []):
                 yield seat_id, finding
 
+    def blocking_stages(self) -> list[tuple[str, str]]:
+        return [
+            (sid, entry["outcome"])
+            for sid in self.seat_ids("screening")
+            if (entry := self.registry["seats"].get(sid)) and entry.get("outcome") in BLOCKING
+        ]
 
-def prepare(manuscript: Path, out: Path, previous: Path | None) -> Review:
+    def source_text(self, name: str) -> str:
+        if name not in self.panel.get("sources", {}):
+            raise ReviewError(f"journal source {name!r} has not been saved with add-source")
+        return (self.folder / "journal" / f"{name}.txt").read_text(encoding="utf-8")
+
+
+def prepare(manuscript: Path, out: Path, previous: Path | None, journal: str | None = None, scope: str = "full") -> Review:
     if (out / "panel.json").exists():
         raise ReviewError(f"{out} already holds a review round; use a new folder for a new round")
-    round_no = 1
+    if scope not in SCOPES:
+        raise ReviewError(f"scope must be one of {', '.join(sorted(SCOPES))}")
+    round_no, seats = 1, None
     if previous is not None:
         prior = Review(previous.resolve())
         if not prior.registry["seats"]:
             raise ReviewError(f"{previous} has no registered findings to follow up")
         round_no = prior.round + 1
+        journal = journal or prior.panel.get("journal")
+        # Re-reviews keep the earlier reviewers (yardstick continuity); rounds made before the screening stages get them added.
+        kept = [
+            seat_entry(s["id"], s["name"], s["engine"], s.get("kind", "reviewer"))
+            for s in prior.panel["seats"]
+        ]
+        known = {s["id"] for s in kept}
+        seats = [seat_entry(sid, name, eng, "screening") for sid, name, eng in SCREENING if sid not in known] + kept
+    if seats is None:
+        seats = [seat_entry(sid, name, eng, "screening") for sid, name, eng in SCREENING]
+        seats += [seat_entry(sid, name, eng, "reviewer") for sid, name, eng in REVIEWERS]
+
     paragraphs = read_paragraphs(manuscript)
     numbered = {f"P{i:04d}": text for i, text in enumerate(paragraphs, start=1)}
-
     (out / "seats").mkdir(parents=True, exist_ok=True)
     write_json(out / "manuscript.json", {"paragraphs": numbered})
     (out / "manuscript.txt").write_text(
@@ -186,19 +291,72 @@ def prepare(manuscript: Path, out: Path, previous: Path | None) -> Review:
         {
             "round": round_no,
             "previous": str(previous.resolve()) if previous else None,
+            "journal": journal,
+            "scope": scope,
+            "gate_override": None,
             "manuscript": {
                 "source": str(manuscript.resolve()),
-                "sha256": hashlib.sha256(manuscript.read_bytes()).hexdigest(),
+                "sha256": sha256(manuscript.read_bytes()),
                 "paragraphs": len(numbered),
                 "prepared_at": now(),
             },
-            "seats": [
-                {"id": sid, "name": name, "engine": engine, "dispatch": None, "fallback": None}
-                for sid, name, engine in SEATS
-            ],
+            "package": [],
+            "sources": {},
+            "seats": seats,
         },
     )
     return Review(out)
+
+
+# ---------- submission package and journal sources ----------
+
+
+def add_file(review: Review, path: Path, role: str) -> dict:
+    if role not in FILE_ROLES:
+        raise ReviewError(f"role must be one of {', '.join(sorted(FILE_ROLES))}")
+    if not path.is_file():
+        raise ReviewError(f"{path} not found")
+    data = path.read_bytes()
+    entry = {"path": str(path.resolve()), "role": role, "bytes": len(data), "sha256": sha256(data), "text": None}
+    if path.suffix.lower() in {".docx", ".md", ".txt"}:
+        target = review.folder / "package" / f"{len(review.panel['package']) + 1:02d}-{path.stem}.txt"
+        target.parent.mkdir(exist_ok=True)
+        target.write_text("\n\n".join(read_paragraphs(path)) + "\n", encoding="utf-8")
+        entry["text"] = str(target.relative_to(review.folder))
+    review.panel["package"] = [e for e in review.panel["package"] if e["path"] != entry["path"]] + [entry]
+    review.save_panel()
+    return entry
+
+
+def add_source(review: Review, name: str, url: str | None = None, file: Path | None = None, fetch: Fetch = http_fetch) -> Path:
+    if not SOURCE_NAME.match(name):
+        raise ReviewError("source name must be lower-case letters, digits and hyphens, e.g. bmc-endo-guidelines")
+    if (url is None) == (file is None):
+        raise ReviewError("give exactly one of --url or --file")
+    if url is not None:
+        try:
+            body, charset = fetch(url)
+        except OSError as exc:
+            raise ReviewError(f"could not fetch {url}: {exc}; save the page text and use --file instead") from exc
+        text, origin = html_to_text(body.decode(charset, errors="replace")), url
+    else:
+        if file.suffix.lower() in {".html", ".htm"}:
+            text = html_to_text(file.read_text(encoding="utf-8-sig", errors="replace"))
+        else:
+            text = "\n\n".join(read_paragraphs(file))
+        origin = str(file.resolve())
+    if not text.strip():
+        raise ReviewError(f"no text extracted from {url or file}")
+    target = review.folder / "journal" / f"{name}.txt"
+    target.parent.mkdir(exist_ok=True)
+    target.write_text(text + "\n", encoding="utf-8")
+    review.panel.setdefault("sources", {})[name] = {
+        "origin": origin,
+        "retrieved_at": now(),
+        "sha256": sha256(text.encode("utf-8")),
+    }
+    review.save_panel()
+    return target
 
 
 # ---------- registering findings ----------
@@ -219,6 +377,21 @@ def quote_errors(review: Review, where: str, item: dict) -> list[str]:
     return []
 
 
+def source_errors(review: Review, where: str, finding: dict) -> list[str]:
+    source, clause = finding.get("source"), finding.get("source_quote")
+    if source is None and clause is None:
+        return [f"{where}: a policy finding must cite the journal text (source and source_quote)"] if finding.get("type") == "policy" else []
+    if not isinstance(source, str) or not isinstance(clause, str) or len(normalize(clause)) < MIN_QUOTE:
+        return [f"{where}: source and source_quote (at least {MIN_QUOTE} characters) go together"]
+    try:
+        text = review.source_text(source)
+    except ReviewError as exc:
+        return [f"{where}: {exc}"]
+    if normalize(clause) not in normalize(text):
+        return [f"{where}: source_quote is not found verbatim in journal source {source!r}: {clause[:80]!r}"]
+    return []
+
+
 def finding_errors(review: Review, where: str, finding: Any, prior_ids: set[str]) -> list[str]:
     if not isinstance(finding, dict):
         return [f"{where}: must be an object"]
@@ -233,6 +406,7 @@ def finding_errors(review: Review, where: str, finding: Any, prior_ids: set[str]
     if "necessity" in finding and finding["necessity"] not in NECESSITY:
         errors.append(f"{where}: necessity must be essential or optional")
     errors += quote_errors(review, where, finding)
+    errors += source_errors(review, where, finding)
 
     follows, resolution = finding.get("follows_up"), finding.get("resolution")
     if follows is not None:
@@ -252,11 +426,24 @@ def add(review: Review, seat_file: Path) -> list[dict]:
     if not isinstance(data, dict):
         raise ReviewError(f"{seat_file} must hold a JSON object")
     seat = review.seat(data.get("seat", ""))
+    kind = seat.get("kind", "reviewer")
+    blocked = review.blocking_stages()
+    if kind == "reviewer" and blocked and not review.panel.get("gate_override"):
+        stages = ", ".join(f"{sid} {outcome}" for sid, outcome in blocked)
+        raise ReviewError(
+            f"screening stopped the manuscript ({stages}); ask the owner, then record their decision with "
+            "`panel.py proceed` before registering reviewers, or `panel.py scope <folder> screening` to stop here"
+        )
     errors = []
     if data.get("engine") != seat["engine"]:
-        errors.append(f"engine {data.get('engine')!r} does not match panel.json ({seat['engine']!r}) for seat {seat['id']}")
+        errors.append(f"engine {data.get('engine')!r} does not match panel.json ({seat['engine']!r}) for {seat['id']}")
     if not isinstance(data.get("summary"), str) or not data["summary"].strip():
         errors.append("summary is required")
+    outcome = data.get("outcome")
+    if kind == "screening" and outcome not in OUTCOMES[seat["id"]]:
+        errors.append(f"outcome for {seat['id']} must be one of {', '.join(sorted(OUTCOMES[seat['id']]))}")
+    if kind == "reviewer" and outcome is not None:
+        errors.append("reviewers do not give an outcome; only the screening stages do")
     strengths, findings = data.get("strengths", []), data.get("findings")
     if not isinstance(strengths, list):
         errors.append("strengths must be a list")
@@ -280,39 +467,67 @@ def add(review: Review, seat_file: Path) -> list[dict]:
     numbered = [{"id": f"R{review.round}-{seat['id']}-{i}", **f} for i, f in enumerate(findings, start=1)]
     review.registry["seats"][seat["id"]] = {
         "engine": data["engine"],
+        "outcome": outcome,
         "summary": data["summary"],
         "strengths": strengths,
         "findings": numbered,
         "source": str(seat_file.resolve()),
-        "source_sha256": hashlib.sha256(seat_file.read_bytes()).hexdigest(),
+        "source_sha256": sha256(seat_file.read_bytes()),
         "registered_at": now(),
     }
     write_json(review.folder / "findings.json", review.registry)
     return numbered
 
 
+def proceed(review: Review, note: str) -> None:
+    if not review.blocking_stages():
+        raise ReviewError("no screening stage has returned or rejected the manuscript; nothing to override")
+    if not note.strip():
+        raise ReviewError("record who decided and why, e.g. '负责人 2026-12-14 要求继续送审，以评估科学问题'")
+    review.panel["gate_override"] = {"note": note, "at": now()}
+    review.save_panel()
+
+
+def set_scope(review: Review, scope: str) -> None:
+    if scope not in SCOPES:
+        raise ReviewError(f"scope must be one of {', '.join(sorted(SCOPES))}")
+    review.panel["scope"] = scope
+    review.save_panel()
+
+
 # ---------- status, rendering and report checks ----------
 
 
 def status_lines(review: Review) -> list[str]:
-    lines = [f"Round {review.round}: {review.panel['manuscript']['source']}"]
+    lines = [
+        f"Round {review.round} ({review.scope}): {review.panel['manuscript']['source']}",
+        f"Journal: {review.panel.get('journal') or 'not set'}; "
+        f"package files: {len(review.panel.get('package', []))}; journal sources: {', '.join(review.panel.get('sources', {})) or 'none'}",
+    ]
     for seat in review.panel["seats"]:
         entry = review.registry["seats"].get(seat["id"])
         state = "not registered"
         if entry:
             counts = {s: sum(f["severity"] == s for f in entry["findings"]) for s in SEVERITIES}
-            state = "registered: " + ", ".join(f"{n} {s}" for s, n in counts.items())
-        extra = "".join(
-            f"; {key} {seat[key]}" for key in ("dispatch", "fallback") if seat.get(key)
-        )
+            state = ("outcome " + entry["outcome"] + "; " if entry.get("outcome") else "") + "registered: " + ", ".join(
+                f"{n} {s}" for s, n in counts.items()
+            )
+        extra = "".join(f"; {key} {seat[key]}" for key in ("dispatch", "fallback") if seat.get(key))
         lines.append(f"- {seat['id']} ({seat['name']}, {seat['engine']}{extra}): {state}")
-    missing = [sid for sid in review.seat_ids() if sid not in review.registry["seats"]]
-    lines.append("All seats registered." if not missing else f"Missing: {', '.join(missing)}")
+    blocked = review.blocking_stages()
+    if blocked:
+        override = review.panel.get("gate_override")
+        lines.append(
+            "GATE: " + ", ".join(f"{sid} {o}" for sid, o in blocked)
+            + (f" - owner chose to continue: {override['note']}" if override else " - ask the owner before running reviewers")
+        )
+    missing = [sid for sid in review.required_ids() if sid not in review.registry["seats"]]
+    lines.append("All required stages and reviewers registered." if not missing else f"Missing: {', '.join(missing)}")
     return lines
 
 
 def render(review: Review) -> str:
-    out = [f"# 第 {review.round} 轮审稿意见汇总", ""]
+    out = [f"# 第 {review.round} 轮意见汇总", ""]
     for seat in review.panel["seats"]:
         entry = review.registry["seats"].get(seat["id"])
         out.append(f"## {seat['name']}（{seat['id']}，{seat['engine']}）")
@@ -320,6 +535,8 @@ def render(review: Review) -> str:
         if not entry:
             out += ["尚未登记。", ""]
             continue
+        if entry.get("outcome"):
+            out += [f"结论：{entry['outcome']}", ""]
         out += [f"总体评价：{entry['summary']}", ""]
         for strength in entry["strengths"]:
             out.append(f"- 优点（{', '.join(strength['location'])}）：{strength['note']}")
@@ -334,6 +551,10 @@ def render(review: Review) -> str:
                 "",
                 f"- 位置：{', '.join(f['location'])}",
                 f"- 原文：“{f['quote']}”",
+            ]
+            if f.get("source"):
+                out.append(f"- 期刊原文（{f['source']}）：“{f['source_quote']}”")
+            out += [
                 f"- 观察：{f['observation']}",
                 f"- 依据：{f['basis']}",
                 f"- 影响：{f['impact']}",
@@ -345,16 +566,19 @@ def render(review: Review) -> str:
 
 def check_report(review: Review, report: Path) -> tuple[list[str], list[str]]:
     text = report.read_text(encoding="utf-8")
-    seats = "|".join(re.escape(s) for s in review.seat_ids())
+    prior = review.previous()
+    ids = set(review.seat_ids()) | (set(prior.seat_ids()) if prior else set())
+    seats = "|".join(re.escape(s) for s in sorted(ids, key=len, reverse=True))
     cited = set(re.findall(rf"\bR\d+-(?:{seats})-\d+\b", text))
     errors, notes = [], []
 
-    missing = [sid for sid in review.seat_ids() if sid not in review.registry["seats"]]
+    missing = [sid for sid in review.required_ids() if sid not in review.registry["seats"]]
     if missing:
-        errors.append(f"seats without registered findings: {', '.join(missing)}")
+        errors.append(f"stages or reviewers without registered findings: {', '.join(missing)}")
+    if review.scope == "full" and review.blocking_stages() and not review.panel.get("gate_override"):
+        errors.append("a screening stage stopped the manuscript but no owner decision to continue is recorded")
 
     current = {f["id"]: f for _, f in review.findings()}
-    prior = review.previous()
     prior_findings = {f["id"]: f for _, f in prior.findings()} if prior else {}
     unknown = sorted(cited - set(current) - set(prior_findings))
     if unknown:
@@ -384,16 +608,37 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("manuscript", type=Path, help=".docx, .md or .txt (extract PDFs to .txt first)")
     p.add_argument("--out", type=Path, required=True, help="new round folder, e.g. reports/<ms>/<date>-r1")
     p.add_argument("--previous", type=Path, help="previous round folder, for a re-review")
+    p.add_argument("--journal", help="target journal name")
+    p.add_argument("--scope", default="full", choices=sorted(SCOPES), help="screening: stages 1-3 only")
 
-    p = sub.add_parser("add", help="validate one reviewer's JSON and register its findings")
+    p = sub.add_parser("add-file", help="record one file of the submission package")
+    p.add_argument("folder", type=Path)
+    p.add_argument("file", type=Path)
+    p.add_argument("--role", required=True, choices=sorted(FILE_ROLES))
+
+    p = sub.add_parser("add-source", help="save a journal requirement text (web page or owner-supplied file)")
+    p.add_argument("folder", type=Path)
+    p.add_argument("name", help="short id, e.g. bmc-endo-guidelines")
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--url")
+    src.add_argument("--file", type=Path, help=".html, .docx, .md or .txt")
+
+    p = sub.add_parser("add", help="validate one stage's or reviewer's JSON and register its findings")
     p.add_argument("folder", type=Path)
     p.add_argument("seat_file", type=Path)
 
-    p = sub.add_parser("status", help="show which reviewers have registered findings")
+    p = sub.add_parser("proceed", help="record the owner's decision to send a stopped manuscript to the reviewers")
     p.add_argument("folder", type=Path)
+    p.add_argument("--note", required=True)
 
-    p = sub.add_parser("render", help="write findings.md, all registered findings grouped by reviewer")
+    p = sub.add_parser("scope", help="set the round to full (stages and reviewers) or screening (stages only)")
     p.add_argument("folder", type=Path)
+    p.add_argument("value", choices=sorted(SCOPES))
+
+    for name, text in (("status", "show the gate and which stages and reviewers are registered"),
+                       ("render", "write findings.md, all registered findings grouped by stage and reviewer")):
+        p = sub.add_parser(name, help=text)
+        p.add_argument("folder", type=Path)
 
     p = sub.add_parser("check-report", help="check that the editor's report cites registered findings only and handles every major one")
     p.add_argument("folder", type=Path)
@@ -402,13 +647,26 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "prepare":
-            review = prepare(args.manuscript, args.out, args.previous)
+            review = prepare(args.manuscript, args.out, args.previous, args.journal, args.scope)
             print(f"Round {review.round}: {len(review.paragraphs)} paragraphs written to {args.out / 'manuscript.txt'}")
             return 0
         review = Review(args.folder)
-        if args.command == "add":
+        if args.command == "add-file":
+            entry = add_file(review, args.file, args.role)
+            print(f"Recorded {entry['role']}: {entry['path']}" + (f" (text in {entry['text']})" if entry["text"] else ""))
+        elif args.command == "add-source":
+            print(f"Saved {add_source(review, args.name, args.url, args.file)}")
+        elif args.command == "add":
             numbered = add(review, args.seat_file)
             print(f"Registered {len(numbered)} finding(s): {', '.join(f['id'] for f in numbered) or 'none'}")
+            if review.blocking_stages() and not review.panel.get("gate_override"):
+                print("GATE: a screening stage stopped the manuscript; tell the owner and wait for their decision.")
+        elif args.command == "proceed":
+            proceed(review, args.note)
+            print("Owner decision recorded; reviewers may now be registered.")
+        elif args.command == "scope":
+            set_scope(review, args.value)
+            print(f"Scope set to {args.value}.")
         elif args.command == "status":
             print("\n".join(status_lines(review)))
         elif args.command == "render":
