@@ -13,7 +13,7 @@ description: 负责人要改自己的稿件时使用，有三种来源：本 bot
 - 回复信写法：[references/response-letter.md](references/response-letter.md)
 - 本轮全部决策材料（只读）：`report.md`、`findings.json`、`findings.md`、`cards.md`、`panel.json`、`techcheck.json`、`journal/`、`manuscript.txt`
 - 稿件记录：`memory/manuscripts/<简称>.md`；目标期刊要求：`memory/journals/<期刊简称>.*`
-- 改写语言按 `academic-humanizer`；章节结构性重写按 `academic-publishing`
+- 改写时只改表达和结构，不改变数字、结果和结论强度。本机装有学术写作类 skills（如 EpiAgentKit 的 `academic-humanizer`、`academic-publishing`）时可以按它们的要求润色；没有也照常工作
 
 ## 1. 进入改稿
 
@@ -89,7 +89,7 @@ description: 负责人要改自己的稿件时使用，有三种来源：本 bot
 
 ## 3. 新结果与数字
 
-- 意见要求补充分析时，写清分析内容（人群、暴露、结局、模型、敏感性分析的具体设定），写入 `analysis_needed`。分析必须在负责人的项目中实际运行（可交给 `analysis-runner` 或由负责人运行），本助理不运行分析、不估计结果。
+- 意见要求补充分析时，写清分析内容（人群、暴露、结局、模型、敏感性分析的具体设定），写入 `analysis_needed`。分析必须在负责人的项目中实际运行（由负责人运行，或交给负责人的分析 bot，如 `analysis-runner`），本助理不运行分析、不估计结果。
 - 尚未得到的数字一律写成 `[[待补：内容]]`，不写示意数字、不按“预期”填写。`revision.py check` 会列出所有未填的占位。
 - 负责人提供了新结果时，核对其来源（项目中的结果文件或输出），再替换占位。
 

@@ -1,19 +1,19 @@
 ---
 name: panel-review
-description: 投稿前预审负责人本人的生物医学与公共卫生稿件：先经 editorial-screening 的送审前三关，再由 5 位分工不同、上下文独立的审稿人（其中一位可由 Codex 担任）审稿，登记可逐字核对原文的意见，最后以编辑身份综合为预计决定、major/minor comments 和修改路线图；返修后按上一轮意见复审。用于“帮我预审这篇稿子”“模拟一下审稿”“投稿前帮我挑问题”“看看改完的稿子是否回应了意见”等请求；审他人投给期刊的保密稿件使用 manuscript-peer-review。
+description: 投稿前预审负责人本人的生物医学与公共卫生稿件：先经 editorial-screening 的送审前三关，再由 5 位分工不同、上下文独立的审稿人（其中一位可由 Codex 担任）审稿，登记可逐字核对原文的意见，最后以编辑身份综合为预计决定、major/minor comments 和修改路线图；返修后按上一轮意见复审。用于“帮我预审这篇稿子”“模拟一下审稿”“投稿前帮我挑问题”“看看改完的稿子是否回应了意见”等请求；不用于审他人投给期刊的保密稿件。
 ---
 
 # 投稿前多审稿人预审
 
-一次完整预审依次是：登记稿件 → 送审前三关（`editorial-screening`）→ 审稿人设定卡 → 5 位审稿人独立审稿 → 编辑综合。专业审查标准以 `manuscript-peer-review` 为准，本技能规定审稿人如何分工、隔离和汇总，以及编辑如何给出结论。
+一次完整预审依次是：登记稿件 → 送审前三关（`editorial-screening`）→ 审稿人设定卡 → 5 位审稿人独立审稿 → 编辑综合。审查维度、报告规范和报告字段见 [references/review-standards.md](references/review-standards.md)；本技能规定审稿人如何分工、隔离和汇总，以及编辑如何给出结论。
 
 工具与文件（在 bot 的 home 目录下运行）：
 
 - 轮次目录与意见库：`python skills/panel-review/scripts/panel.py <prepare|add-file|add-source|add|proceed|scope|status|render|check-report> ...`（`--help` 查看参数）
 - 5 位审稿人的职责与输出格式：[references/seat-cards.md](references/seat-cards.md)
 - 编辑综合规则与报告结构：[references/editorial-rules.md](references/editorial-rules.md)
-- 审查维度、报告规范与 comment 字段：`~/.claude/skills/manuscript-peer-review/references/` 下的 `review-criteria.md`、`reporting-guidelines.md`、`report-template.md`
-- 引文核验：`python ~/.claude/skills/evidence-research/scripts/verify_sources.py <DOI|PMID|题名> --pretty`
+- 审查维度、报告规范对照、偏倚评价工具、报告字段和覆盖矩阵：[references/review-standards.md](references/review-standards.md)
+- 引文核验：`python skills/panel-review/scripts/verify_refs.py <DOI|PMID|"题名"> ... --pretty`，经 Crossref 和 PubMed 核对文献是否存在、是否撤稿
 - Codex 审稿人：Orca 命令行，可执行文件取环境变量 `ORCA_CLI_COMMAND`，下文记作 `ORCA`
 
 ## 0. 登记稿件
@@ -25,15 +25,15 @@ description: 投稿前预审负责人本人的生物医学与公共卫生稿件�
 2. 确认唯一一份稿件（路径与版本）、目标期刊、文章类型、投稿包中的其他文件，以及是否有已发表的方案或注册号。多个候选版本并存时先问。目标期刊未定时，送审前三关无法进行，只做审稿团并在报告中说明。
 3. 生成带段落编号的全文：
    - `.docx`、`.md`、`.txt`：`python skills/panel-review/scripts/panel.py prepare <稿件> --out reports/<稿件简称>/<YYYY-MM-DD>-r1 --journal "<期刊全名>"`
-   - `.pdf`：先用 `pdf` 技能把正文提取为 UTF-8 文本并核对页码、表格和图例没有串行，再对该 `.txt` 运行 `prepare`。
+   - `.pdf`：先用本机可用的 PDF 工具（如 `pdf` 技能）把正文提取为 UTF-8 文本并核对页码、表格和图例没有串行，再对该 `.txt` 运行 `prepare`。
    - 复审时加 `--previous <上一轮目录>`，轮次目录写作 `-r2`、`-r3`；目标期刊和审稿团沿用上一轮。
 4. 打开生成的 `manuscript.txt` 抽查表格、脚注和公式是否完整。`prepare` 只读取正文段落和表格文字，不读取图片、脚注、批注和文本框；这些内容需要负责人另行提供图片或 PDF 页面，否则在覆盖范围中列为“未读取”。
 5. 转 `editorial-screening` 完成送审前三关。三关中任何一关会导致退回或直接拒稿时，按该技能第 5 步停下，等负责人决定后再继续。
 
 ## 1. 领域分析与设定卡
 
-1. 通读 `manuscript.txt`，判定研究设计、研究问题（PICO/PECO 或 estimand）、主要方法和适用的报告规范（按 `reporting-guidelines.md`）。
-2. 参考编辑初审（`desk`）在总体评价中提出的审稿人专长。负责人明确要求按某刊范式调整时，才另外使用 `journal-style`。
+1. 通读 `manuscript.txt`，判定研究设计、研究问题（PICO/PECO 或 estimand）、主要方法和适用的报告规范（按 `review-standards.md` 第 2 节）。
+2. 参考编辑初审（`desk`）在总体评价中提出的审稿人专长。负责人明确要求按某刊的发表范式调整，且本机装有相应的期刊范式 skill 时，才另外使用。
 3. 按 [seat-cards.md](references/seat-cards.md) 为 5 位审稿人各写一张设定卡：专业背景、重点检查内容、适用的报告规范条目和运行模型。默认方法学与统计审稿人由 Codex 担任，其余由 Claude 担任。把设定卡写入 `cards.md`，并把各审稿人的运行模型写入 `panel.json` 的 `engine` 字段（`claude` 或 `codex`）。
 4. 在聊天中展示：覆盖范围（已读取、未读取、无法读取的部分）、三关结论摘要、5 张设定卡、哪一位由 Codex 担任，以及这意味着稿件全文会发送给 OpenAI 的模型。然后**结束本轮，等待负责人确认**。
    - 负责人接受全部设定卡后进入第 2 步；只修改部分设定卡时，更新后重新展示，仍然等待。
@@ -44,7 +44,7 @@ description: 投稿前预审负责人本人的生物医学与公共卫生稿件�
 
 ## 2. 独立审稿
 
-每位审稿人只拿到：自己的设定卡、`manuscript.txt` 的路径、`seat-cards.md` 中自己的那一节和公共规则、`review-criteria.md` 的路径，以及输出文件路径 `seats/<审稿人编号>.json`。不得交给审稿人：其他审稿人的意见、三关的结论、你自己的初步看法、负责人对稿件的评价或期望、投稿经历（例如曾被某刊拒稿）。
+每位审稿人只拿到：自己的设定卡、`manuscript.txt` 的路径、`seat-cards.md` 中自己的那一节和公共规则、`review-standards.md` 的路径，以及输出文件路径 `seats/<审稿人编号>.json`。不得交给审稿人：其他审稿人的意见、三关的结论、你自己的初步看法、负责人对稿件的评价或期望、投稿经历（例如曾被某刊拒稿）。
 
 1. **先启动 Codex 审稿人**（`engine` 为 `codex` 的那一位）：
    1. 把任务说明写入 `seats/<编号>.spec.md`，内容包括上述材料的绝对路径、[seat-cards.md](references/seat-cards.md) 的“输出格式”和“公共规则”两节原文、输出文件的绝对路径，以及“只读稿件、只写这一个输出文件、完成后报告”的要求。
@@ -59,7 +59,7 @@ description: 投稿前预审负责人本人的生物医学与公共卫生稿件�
 
 1. 运行 `render <轮次目录>` 生成 `findings.md`，按 [editorial-rules.md](references/editorial-rules.md) 写 `report.md`。
 2. 编辑综合只能使用已登记的意见：合并同一根源的问题，标出几位审稿人一致和有分歧的意见，对分歧给出裁决和理由。每条 major 意见（包括三关和魔鬼代言人的）都必须在报告中以其编号出现，写明采纳、合并或不采纳及理由。
-3. 对审稿人引用的外部文献，用 `verify_sources.py` 核验后再写入报告；核验失败的引文删去或标为“未核验”。
+3. 对审稿人引用的外部文献，用 `verify_refs.py` 核验后再写入报告：`verified` 且未撤稿的照用；`retracted` 为真的不作为依据，并在报告中说明；`candidates` 由你对照候选记录判断是哪一篇，判断不了的标为“未核验”；`not_found` 删去或标为“未核验”；`error` 是网络问题，稍后重跑，不当作找不到。
 4. 运行 `check-report <轮次目录> report.md`，修正全部 ERROR 后才交付。
 
 ## 4. 复审（返修后）
@@ -77,7 +77,7 @@ description: 投稿前预审负责人本人的生物医学与公共卫生稿件�
    - `memory/manuscripts/<简称>.md`：稿件路径、目标期刊、预审轮次表（轮次、日期、目录、三关结论、预计决定），以及负责人告知的投稿经过（拒稿、申诉、改投），每条写日期。
    - `memory/journals/<期刊简称>.md` 与 `.json`：本轮从期刊原文核对过的要求，写查阅日期和来源网址；与旧记录不同时更新原条目，不并列保留两种说法。
    - `MEMORY.md`：该稿件只保留一行索引 `- <日期> 稿件 <简称>（<题目要点>）：最近一轮 <目录>；详情 memory/manuscripts/<简称>.md`。更新时先用 `orca bot memory forget --fact '<旧行原文>'` 删除旧行，再写新行；直接从文件里删除的行会被 Orca 恢复。
-4. 负责人要求输出 Word 时，用 `docx` 技能从 `report.md` 生成，不改变内容。
+4. 负责人要求输出 Word 时，用本机可用的 Word 工具（如 `docx` 技能）从 `report.md` 生成，不改变内容；没有时说明并只交付 Markdown。
 
 ## 完成条件
 

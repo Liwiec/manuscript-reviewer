@@ -28,7 +28,7 @@ description: 模拟期刊送审前的三关：编辑部技术审查、助理编�
 2. 逐个登记投稿包文件：`panel.py add-file <轮次目录> <文件> --role <manuscript|title-page|cover-letter|figure|table|supplement|checklist|other>`。正文本身也登记为 `manuscript`。
 3. 保存期刊要求原文，每个页面或文件一个来源：
    - 网页：`panel.py add-source <轮次目录> <来源名> --url <作者须知网址>`。网站拒绝自动访问时，请负责人提供页面内容或另存的文件。
-   - 负责人提供的文件：`panel.py add-source <轮次目录> <来源名> --file <文件>`（`.html`、`.docx`、`.md`、`.txt`；PDF 先用 `pdf` 技能转为文本）。
+   - 负责人提供的文件：`panel.py add-source <轮次目录> <来源名> --file <文件>`（`.html`、`.docx`、`.md`、`.txt`；PDF 先用本机可用的 PDF 工具（如 `pdf` 技能）转为文本）。
    - 至少保存：稿件类型要求（字数、结构、章节）、编辑政策（接受与不接受的研究类型、二次分析与公开数据库政策）、伦理与数据政策。只读期刊官网或出版社页面，不用第三方转述。
 4. 依据保存的原文建立或更新 `memory/journals/<期刊简称>.json`（格式见 journal-profile.md）。每个数值都必须能在已保存的来源中找到；找不到的项不写，不凭记忆补。
 

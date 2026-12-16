@@ -45,7 +45,7 @@
 
 ## 5. Major comments
 
-每条使用 manuscript-peer-review 模板的字段（Type、Location、Observation、Basis、Why it matters、Requested action、Verification status），另加“来源意见”和“一致/分歧”。
+每条使用 [review-standards.md](review-standards.md) 第 4 节的字段。
 
 ### M1. <问题标题>
 
@@ -55,7 +55,7 @@
 
 ## 8. 覆盖矩阵
 
-沿用 manuscript-peer-review 模板的维度表。
+使用 [review-standards.md](review-standards.md) 第 5 节的表。
 
 ## 9. 修改路线图
 

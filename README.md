@@ -35,9 +35,13 @@ An [Orca](https://github.com/stablyai/orca) bot for impartial pre-submission rev
 
 依赖：
 
-- [Orca](https://github.com/stablyai/orca)，bot 使用 Claude Code 运行；跨模型审稿人需要 Orca 中可用的 Codex。
+- [Orca](https://github.com/stablyai/orca)，bot 使用 Claude Code 运行；跨模型审稿人需要 Orca 中可用的 Codex，没有时该审稿人改由 Claude 担任。
 - Python 3.10 及以上，只用标准库。
-- [EpiAgentKit](https://github.com/KangWang42/EpiAgentKit) 中的 skills，安装在 `~/.claude/skills/` 下：`manuscript-peer-review`（审查标准与报告字段）、`evidence-research`（引文核验）、`academic-humanizer` 和 `academic-publishing`（改稿语言与结构）。
+- 能访问期刊网站、Crossref 和 PubMed 的网络（保存期刊要求、核验引文）。设置环境变量 `NCBI_API_KEY` 可提高 PubMed 的请求限额，不设置也能使用。
+
+本仓库自带审查标准、报告规范对照和引文核验脚本，不依赖其他 skills。
+
+推荐同时安装 [EpiAgentKit](https://github.com/KangWang42/EpiAgentKit)：它是一套流行病学与生物统计研究工作流 skills。装在 `~/.claude/skills/` 下后，改稿助理可以按其中的 `academic-humanizer`、`academic-publishing` 润色和重写；读写 PDF、Word 时也会用到 `pdf`、`docx` 等文件处理 skills。
 
 步骤：
 
@@ -76,7 +80,8 @@ An [Orca](https://github.com/stablyai/orca) bot for impartial pre-submission rev
 ```text
 SOUL.md                          bot 的身份、工作方式和禁止事项
 skills/editorial-screening/      送审前三关；scripts/techcheck.py 做技术审查计数
-skills/panel-review/             审稿团、编辑综合和复审；scripts/panel.py 登记稿件、期刊原文和意见
+skills/panel-review/             审稿团、编辑综合和复审；scripts/panel.py 登记稿件、期刊原文和意见，
+                                 scripts/verify_refs.py 核验引文与撤稿，references/review-standards.md 为审查标准
 skills/revision-assistant/       改稿助理；scripts/revision.py 记录修改决定并生成修改方案和回复信
 tests/                           脚本测试，不需要复制到 bot 目录
 ```
